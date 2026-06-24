@@ -80,7 +80,7 @@ from ogx_api import (
 )
 from ogx_api.inference import OpenAIChatCompletionRequestWithExtraBody, ServiceTier
 
-from .memory import resolve_memory_context
+from .memory import resolve_memory_context, write_conversation_memory
 from .streaming import StreamingResponseOrchestrator
 from .tool_executor import ToolExecutor
 from .types import ChatCompletionContext, ToolContext
@@ -356,6 +356,73 @@ class OpenAIResponsesImpl:
             insert_at = index + 1
 
         messages.insert(insert_at, OpenAISystemMessageParam(content=memory_context))
+
+    def _schedule_memory_write(
+        self,
+        conversation_id: str | None,
+        response_id: str,
+        response_status: str | None,
+        model: str | None,
+        memory: MemoryToolConfig | None,
+        metadata: dict[str, str] | None,
+        safety_identifier: str | None,
+    ) -> None:
+        if (
+            not self.memory_config.write_enabled
+            or response_status != "completed"
+            or not conversation_id
+            or not (
+                memory.vector_store_id
+                if memory and memory.vector_store_id
+                else self.memory_config.default_vector_store_id
+            )
+        ):
+            return
+
+        create_detached_background_task(
+            self._write_conversation_memory_safe(
+                conversation_id=conversation_id,
+                response_id=response_id,
+                response_status=response_status,
+                model=model,
+                memory=memory,
+                metadata=metadata,
+                safety_identifier=safety_identifier,
+            )
+        )
+
+    async def _write_conversation_memory_safe(
+        self,
+        conversation_id: str,
+        response_id: str,
+        response_status: str | None,
+        model: str | None,
+        memory: MemoryToolConfig | None,
+        metadata: dict[str, str] | None,
+        safety_identifier: str | None,
+    ) -> None:
+        try:
+            await write_conversation_memory(
+                inference_api=self.inference_api,
+                files_api=self.files_api,
+                vector_io_api=self.vector_io_api,
+                responses_store=self.responses_store,
+                memory_config=self.memory_config,
+                request_memory=memory,
+                conversation_id=conversation_id,
+                response_id=response_id,
+                response_status=response_status,
+                model=model,
+                metadata=metadata,
+                safety_identifier=safety_identifier,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to write memory summary",
+                conversation_id=conversation_id,
+                response_id=response_id,
+                error=str(exc),
+            )
 
     async def _prepend_prompt(
         self,
@@ -1266,6 +1333,15 @@ class OpenAIResponsesImpl:
                         )
                         await self._sync_response_to_conversation(conversation, input, output_items)
                         await self.responses_store.store_conversation_messages(conversation, messages_to_store)
+                        self._schedule_memory_write(
+                            conversation_id=conversation,
+                            response_id=final_response.id,
+                            response_status=final_response.status,
+                            model=model,
+                            memory=memory,
+                            metadata=metadata,
+                            safety_identifier=safety_identifier,
+                        )
 
                 yield stream_chunk
 

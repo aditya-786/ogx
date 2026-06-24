@@ -4,21 +4,43 @@
 # This source code is licensed under the terms described in the LICENSE file in
 # the root directory of this source tree.
 
+import io
+import re
+import time
 from html import escape
 from typing import Any
+
+from fastapi import UploadFile
 
 from ogx.core.request_headers import get_authenticated_user
 from ogx.log import get_logger
 from ogx.providers.inline.responses.builtin.config import MemoryConfig
-from ogx_api import OpenAIResponseInput, OpenAIResponseMessage, VectorIO, VectorStoreNotFoundError
+from ogx.providers.utils.responses.responses_store import ResponsesStore
+from ogx_api import (
+    Files,
+    Inference,
+    OpenAIFileUploadPurpose,
+    OpenAIMessageParam,
+    OpenAIResponseInput,
+    OpenAIResponseMessage,
+    OpenAIUserMessageParam,
+    UploadFileRequest,
+    VectorIO,
+    VectorStoreNotFoundError,
+)
+from ogx_api.inference import OpenAIChatCompletionRequestWithExtraBody
 from ogx_api.responses.models import MemoryToolConfig
-from ogx_api.vector_io.models import OpenAISearchVectorStoreRequest, VectorStoreSearchResponse
+from ogx_api.vector_io.models import OpenAIAttachFileRequest, OpenAISearchVectorStoreRequest, VectorStoreSearchResponse
 
 from .utils import APPROX_CHARS_PER_TOKEN
 
 logger = get_logger(name=__name__, category="openai_responses::memory")
 
 _TRUNCATION_SUFFIX = "[truncated]"
+_SECRET_PATTERNS = (
+    re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE),
+    re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
+)
 
 
 def extract_memory_query(input: str | list[OpenAIResponseInput]) -> str | None:
@@ -109,6 +131,7 @@ async def resolve_memory_context(
                 max_num_results=max_num_results,
                 ranking_options=ranking_options,
                 rewrite_query=False,
+                search_mode="hybrid",
             ),
         )
     except VectorStoreNotFoundError as exc:
@@ -127,6 +150,138 @@ async def resolve_memory_context(
         results=search_response.data,
         max_context_tokens=max_context_tokens,
     )
+
+
+async def write_conversation_memory(
+    inference_api: Inference,
+    files_api: Files,
+    vector_io_api: VectorIO,
+    responses_store: ResponsesStore,
+    memory_config: MemoryConfig,
+    request_memory: MemoryToolConfig | None,
+    conversation_id: str | None,
+    response_id: str,
+    response_status: str | None,
+    model: str | None,
+    metadata: dict[str, str] | None,
+    safety_identifier: str | None,
+) -> None:
+    if (
+        not memory_config.enabled
+        or not memory_config.write_enabled
+        or response_status != "completed"
+        or not conversation_id
+    ):
+        return
+    if request_memory is not None and not request_memory.enabled:
+        return
+
+    vector_store_id = (
+        request_memory.vector_store_id
+        if request_memory is not None and request_memory.vector_store_id is not None
+        else memory_config.default_vector_store_id
+    )
+    if not vector_store_id:
+        logger.debug("Skipping memory write without vector store")
+        return
+
+    owner_id = _resolve_owner_id(request_memory, metadata, safety_identifier)
+    if not owner_id:
+        logger.debug("Skipping memory write without owner")
+        return
+
+    summarization_model = memory_config.summarization_model or model
+    if not summarization_model:
+        logger.warning(
+            "Failed to write memory summary",
+            reason="missing summarization model",
+            conversation_id=conversation_id,
+            response_id=response_id,
+        )
+        return
+
+    messages = await responses_store.get_conversation_messages(conversation_id)
+    if not messages:
+        logger.debug("Skipping memory write without conversation messages", conversation_id=conversation_id)
+        return
+
+    summary_text = await _generate_memory_summary(
+        inference_api=inference_api,
+        model=summarization_model,
+        messages=messages,
+        summarization_prompt=memory_config.summarization_prompt,
+    )
+    if not summary_text:
+        logger.debug("Skipping memory write without summary text", conversation_id=conversation_id)
+        return
+
+    created_at = int(time.time())
+    markdown = _format_memory_markdown(
+        summary_text=redact_memory_summary(summary_text),
+        messages=messages,
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        response_id=response_id,
+        created_at=created_at,
+    )
+    upload = UploadFile(
+        file=io.BytesIO(markdown.encode("utf-8")),
+        filename=f"{conversation_id}.memory.md",
+        size=len(markdown.encode("utf-8")),
+    )
+    uploaded_file = await files_api.openai_upload_file(
+        request=UploadFileRequest(purpose=OpenAIFileUploadPurpose.ASSISTANTS),
+        file=upload,
+    )
+
+    previous_record = await responses_store.get_memory_record(
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        vector_store_id=vector_store_id,
+    )
+    attached_file = await vector_io_api.openai_attach_file_to_vector_store(
+        vector_store_id=vector_store_id,
+        request=OpenAIAttachFileRequest(
+            file_id=uploaded_file.id,
+            attributes={
+                memory_config.memory_metadata_key: True,
+                memory_config.owner_metadata_key: owner_id,
+                "conversation_id": conversation_id,
+                "response_id": response_id,
+                "created_at": float(created_at),
+            },
+        ),
+    )
+    if getattr(attached_file, "status", None) == "failed":
+        logger.warning(
+            "Failed to write memory summary",
+            reason="vector store attachment failed",
+            vector_store_id=vector_store_id,
+            file_id=uploaded_file.id,
+        )
+        return
+
+    await responses_store.upsert_memory_record(
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        vector_store_id=vector_store_id,
+        file_id=uploaded_file.id,
+        response_id=response_id,
+    )
+
+    if previous_record is not None and previous_record.file_id != uploaded_file.id:
+        try:
+            await vector_io_api.openai_delete_vector_store_file(
+                vector_store_id=vector_store_id,
+                file_id=previous_record.file_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to delete previous memory file",
+                vector_store_id=vector_store_id,
+                file_id=previous_record.file_id,
+                error=str(exc),
+            )
 
 
 def _resolve_owner_id(
@@ -154,6 +309,81 @@ def _normalize_owner_id(owner_id: str | None) -> str | None:
         return None
     owner_id = owner_id.strip()
     return owner_id or None
+
+
+async def _generate_memory_summary(
+    inference_api: Inference,
+    model: str,
+    messages: list[OpenAIMessageParam],
+    summarization_prompt: str,
+) -> str:
+    summary_messages = list(messages)
+    summary_messages.append(OpenAIUserMessageParam(role="user", content=summarization_prompt))
+    completion = await inference_api.openai_chat_completion(
+        OpenAIChatCompletionRequestWithExtraBody(
+            model=model,
+            messages=summary_messages,
+            stream=False,
+        )
+    )
+
+    if hasattr(completion, "choices") and completion.choices:
+        choice = completion.choices[0]
+        if choice.message and choice.message.content:
+            return choice.message.content
+    return ""
+
+
+def redact_memory_summary(summary_text: str) -> str:
+    redacted = summary_text
+    for pattern in _SECRET_PATTERNS:
+        redacted = pattern.sub("[redacted]", redacted)
+    return redacted
+
+
+def _format_memory_markdown(
+    summary_text: str,
+    messages: list[OpenAIMessageParam],
+    owner_id: str,
+    conversation_id: str,
+    response_id: str,
+    created_at: int,
+) -> str:
+    transcript = _format_memory_transcript(messages)
+    return (
+        "# Conversation Memory\n\n"
+        f"- owner_id: {owner_id}\n"
+        f"- conversation_id: {conversation_id}\n"
+        f"- response_id: {response_id}\n"
+        f"- created_at: {created_at}\n\n"
+        "## Summary\n\n"
+        f"{summary_text.strip()}\n"
+        "\n## Searchable Conversation Transcript\n\n"
+        f"{transcript}\n"
+    )
+
+
+def _format_memory_transcript(messages: list[OpenAIMessageParam]) -> str:
+    lines: list[str] = []
+    for message in messages:
+        text = _message_content_to_text(message.content).strip()
+        if text:
+            lines.append(f"- {message.role}: {redact_memory_summary(text)}")
+    return "\n".join(lines)
+
+
+def _message_content_to_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+
+    text_segments: list[str] = []
+    for content_item in content:
+        text = content_item.get("text") if isinstance(content_item, dict) else getattr(content_item, "text", None)
+        if isinstance(text, str) and text:
+            text_segments.append(text)
+    return "\n".join(text_segments)
 
 
 def _extract_text_from_message(message: OpenAIResponseMessage) -> list[str]:
